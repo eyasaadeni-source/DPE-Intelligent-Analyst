@@ -1,8 +1,11 @@
-
-.venv/
-__pycache__/
+/.venv/
+/__pycache__/
 *.pyc
 .env
-data/*.csv
-data/*.parquet
-data/*.duckdb
+
+/data/*.csv
+!/data/dpe_villeurbanne.csv
+/data/*.parquet
+/data/*.duckdb
+
+/graphiques/
