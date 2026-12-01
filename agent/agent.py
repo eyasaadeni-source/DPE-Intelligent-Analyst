@@ -1,0 +1,1153 @@
+
+import asyncio
+import json
+import re
+import unicodedata
+from pathlib import Path
+
+from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
+from ollama import AsyncClient
+
+
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+SERVEUR_MCP = BASE_DIR / "mcp_server" / "server.py"
+
+MODEL = "qwen2.5-coder:3b"
+DELAI_INTERPRETATION = 120
+MAX_OUTILS_PLAN = 6
+
+SYSTEM_PROMPT = """
+Tu es DPE Intelligent Analyst, un agent spécialisé
+dans l'analyse des performances énergétiques des logements.
+
+Tu dois analyser chaque demande et choisir les outils MCP
+nécessaires. Tu peux choisir plusieurs outils si la demande
+nécessite plusieurs analyses.
+
+Règles :
+1. Ne jamais inventer de chiffres.
+2. Ne jamais nettoyer les données sans demande explicite.
+3. Utiliser uniquement les outils disponibles.
+4. Ne jamais inventer un nom d'outil ou un argument.
+5. Respecter les résultats réels.
+6. La classe A est la meilleure et G la moins performante.
+7. Une consommation élevée indique une moins bonne performance.
+8. Ne pas confondre etiquette_dpe et etiquette_ges.
+9. Une corrélation ne prouve pas une causalité.
+10. Ne pas sélectionner plusieurs fois le même outil.
+11. Pour une analyse complète, utiliser les outils pertinents
+    pour le diagnostic, les statistiques, la répartition DPE,
+    la consommation et les corrélations.
+12. Ne pas sélectionner l'outil de nettoyage sans demande
+    explicite de l'utilisateur.
+13. Pour une question nécessitant un comptage ou un calcul
+    personnalisé, utiliser l'outil SQL.
+14. Pour connaître le nombre total de logements ou de lignes
+    du dataset, utiliser obligatoirement diagnostic_dataset.
+15. Ne jamais confondre le nombre total de lignes avec le
+    nombre de valeurs renseignées dans une colonne.
+16. Ne jamais déduire le nombre total de logements à partir
+    des statistiques descriptives.
+"""
+
+
+# ==================================================
+# 2. NORMALISATION
+# ==================================================
+
+def normaliser(texte):
+    texte = str(texte).lower()
+    texte = unicodedata.normalize("NFKD", texte)
+
+    return "".join(
+        c for c in texte
+        if not unicodedata.combining(c)
+    )
+
+
+# ==================================================
+# 2.1 DETECTION DU NOMBRE TOTAL DE LOGEMENTS
+# ==================================================
+
+def est_question_nombre_total(question):
+
+    q = normaliser(question)
+
+    exclusions = [
+        "par classe",
+        "par periode",
+        "selon la classe",
+        "selon les classes",
+        "repartition",
+        "distribution"
+    ]
+
+    if any(mot in q for mot in exclusions):
+        return False
+
+    expressions = [
+        "combien de logements",
+        "combien de logement",
+        "nombre total de logements",
+        "nombre de logements dans le dataset",
+        "nombre de logements du dataset",
+        "nombre de logements dans le fichier",
+        "nombre total de logements dans",
+        "combien d'enregistrements",
+        "combien d enregistrements",
+        "nombre total d'enregistrements",
+        "nombre total d enregistrements",
+        "combien de lignes",
+        "nombre total de lignes",
+        "nombre de lignes du dataset",
+        "taille du dataset",
+        "nombre total d'observations",
+        "combien d'observations"
+    ]
+
+    return any(expression in q for expression in expressions)
+
+
+# ==================================================
+# 3. CONVERSION DES OUTILS MCP
+# ==================================================
+
+def convertir_outils_mcp(outils_mcp):
+
+    outils_ollama = []
+    schemas_outils = {}
+
+    for outil in outils_mcp:
+
+        schema = getattr(outil, "input_schema", None)
+
+        if schema is None:
+            schema = getattr(outil, "inputSchema", None)
+
+        if not isinstance(schema, dict):
+            schema = {
+                "type": "object",
+                "properties": {}
+            }
+
+        schemas_outils[outil.name] = schema
+
+        outils_ollama.append({
+            "type": "function",
+            "function": {
+                "name": outil.name,
+                "description": outil.description or "",
+                "parameters": schema
+            }
+        })
+
+    return outils_ollama, schemas_outils
+
+
+# ==================================================
+# 4. SELECTION PAR REGLES (SECOURS)
+# ==================================================
+
+def selectionner_outils(question, noms_outils):
+
+    q = normaliser(question)
+    selection = []
+
+    def ajouter(nom):
+        if nom in noms_outils and nom not in selection:
+            selection.append(nom)
+
+    analyse_complete = any(mot in q for mot in [
+        "analyse complete",
+        "analyse globale complete",
+        "analyse tout le dataset",
+        "analyse generale complete",
+        "fais une analyse globale",
+        "fais une analyse complete",
+        "rapport complet",
+        "bilan complet"
+    ])
+
+    if analyse_complete:
+        for nom in [
+            "diagnostic_dataset",
+            "obtenir_statistiques",
+            "obtenir_repartition_dpe",
+            "obtenir_consommation_par_classe",
+            "obtenir_correlations"
+        ]:
+            ajouter(nom)
+
+        return selection
+
+    # PRIORITE : nombre total de logements
+    if est_question_nombre_total(q):
+        ajouter("diagnostic_dataset")
+        return selection
+
+    if any(mot in q for mot in [
+        "nettoie",
+        "nettoyage",
+        "corrige les donnees",
+        "nettoyer le dataset"
+    ]):
+        ajouter("diagnostic_dataset")
+        ajouter("nettoyer_dataset_mcp")
+        return selection
+
+    if any(mot in q for mot in [
+        "diagnostic",
+        "valeurs manquantes",
+        "doublons",
+        "qualite des donnees",
+        "etat du dataset"
+    ]):
+        ajouter("diagnostic_dataset")
+        return selection
+
+    if any(mot in q for mot in [
+        "correlation",
+        "correlations",
+        "relation entre",
+        "relations entre",
+        "lien entre",
+        "liens entre",
+        "variables liees"
+    ]):
+        ajouter("obtenir_correlations")
+        return selection
+
+    if any(mot in q for mot in [
+        "statistique",
+        "statistiques",
+        "resume statistique",
+        "resume du dataset",
+        "surface moyenne",
+        "surface mediane",
+        "emissions moyennes"
+    ]):
+        ajouter("obtenir_statistiques")
+        return selection
+
+    if any(mot in q for mot in [
+        "repartition",
+        "classe la plus frequente",
+        "plus representee",
+        "distribution des classes",
+        "nombre par classe"
+    ]):
+        ajouter("obtenir_repartition_dpe")
+        return selection
+
+    if any(mot in q for mot in [
+        "consommation",
+        "consomme",
+        "performance energetique"
+    ]):
+        ajouter("obtenir_consommation_par_classe")
+        return selection
+
+    if any(mot in q for mot in [
+        "periode de construction",
+        "periodes de construction",
+        "annee de construction",
+        "logements anciens",
+        "logements recents"
+    ]):
+        ajouter("obtenir_logements_par_periode")
+        return selection
+
+    if any(mot in q for mot in [
+        "requete sql",
+        "sql",
+        "execute cette requete"
+    ]):
+        ajouter("executer_requete_sql")
+
+    return selection
+
+
+# ==================================================
+# 5. EXTRACTION DES APPELS JSON
+# ==================================================
+
+def extraire_appel_json(contenu, noms_outils):
+
+    if not contenu:
+        return None
+
+    debut = contenu.find("{")
+    fin = contenu.rfind("}")
+
+    if debut == -1 or fin == -1:
+        return None
+
+    try:
+        donnees = json.loads(contenu[debut:fin + 1])
+
+        if isinstance(donnees, dict):
+            nom = donnees.get("name")
+            arguments = donnees.get("arguments", {})
+
+            if nom in noms_outils and isinstance(arguments, dict):
+                return {
+                    "name": nom,
+                    "arguments": arguments
+                }
+
+    except (json.JSONDecodeError, AttributeError):
+        pass
+
+    return None
+
+
+# ==================================================
+# 6. PLANIFICATION INTELLIGENTE AVEC QWEN
+# ==================================================
+
+
+async def planifier_outils_avec_ia(
+    client_ollama,
+    question,
+    outils_ollama,
+    noms_outils
+):
+    """
+    Planification des outils :
+    - Nombre total de logements : diagnostic direct
+    - Classe DPE la plus représentée : répartition directe
+    - Questions ciblées et comparaisons : SQL
+    - Autres analyses : Qwen
+    - En cas d'échec : plan de secours
+    """
+
+    if not outils_ollama:
+        return []
+
+    question_normalisee = normaliser(question)
+
+    # --------------------------------------------------
+    # 1. NOMBRE TOTAL DE LOGEMENTS
+    # --------------------------------------------------
+
+    if (
+        est_question_nombre_total(question_normalisee)
+        and "diagnostic_dataset" in noms_outils
+    ):
+        print("\n[Agent] Comptage total : diagnostic_dataset")
+
+        return [{
+            "name": "diagnostic_dataset",
+            "arguments": {}
+        }]
+
+    # --------------------------------------------------
+    # 2. CLASSE DPE LA PLUS REPRESENTEE
+    # --------------------------------------------------
+
+    expressions_repartition = [
+        "classe dpe la plus representee",
+        "classe la plus representee",
+        "classe dpe la plus frequente",
+        "classe la plus frequente",
+        "quelle classe est la plus representee",
+        "quelle est la classe la plus representee",
+        "quelle classe est la plus frequente",
+        "quelle est la classe la plus frequente",
+        "repartition des classes dpe",
+        "repartition des classes energetiques"
+    ]
+
+    if (
+        any(mot in question_normalisee for mot in expressions_repartition)
+        and "obtenir_repartition_dpe" in noms_outils
+    ):
+        print("\n[Agent] Répartition DPE : obtenir_repartition_dpe")
+
+        return [{
+            "name": "obtenir_repartition_dpe",
+            "arguments": {}
+        }]
+
+    # --------------------------------------------------
+    # 3. DETECTION DES CLASSES DPE
+    # --------------------------------------------------
+
+    classes_detectees = re.findall(
+        r"\bclasses?\s+([a-g])\b",
+        question_normalisee
+    )
+
+    classes_detectees += re.findall(
+        r"\b(?:et|ou|,)\s*([a-g])\b",
+        question_normalisee
+    )
+
+    classes_uniques = set(classes_detectees)
+    comparaison_classes = len(classes_uniques) >= 2
+
+    # --------------------------------------------------
+    # 4. DETECTION DES CALCULS PERSONNALISES
+    # --------------------------------------------------
+
+    demande_personnalisee = any(
+        mot in question_normalisee
+        for mot in [
+            "combien",
+            "nombre de",
+            "quel est le nombre",
+            "quelle est la consommation",
+            "consommation moyenne",
+            "moyenne",
+            "compare",
+            "comparaison",
+            "cout moyen",
+            "surface moyenne",
+            "emissions moyennes",
+            "difference",
+            "ecart"
+        ]
+    )
+
+    # --------------------------------------------------
+    # 5. QUESTIONS CIBLEES : SQL
+    # --------------------------------------------------
+
+    if (
+        (
+            (bool(classes_detectees) and demande_personnalisee)
+            or comparaison_classes
+        )
+        and "executer_requete_sql" in noms_outils
+    ):
+        print("\n[Agent] Question ciblée : utilisation de SQL.")
+
+        return [{
+            "name": "executer_requete_sql",
+            "arguments": {}
+        }]
+
+    # --------------------------------------------------
+    # 6. PLANIFICATION AVEC QWEN
+    # --------------------------------------------------
+
+    prompt = f"""
+Tu es un planificateur intelligent d'analyses de données.
+
+Demande utilisateur :
+{question}
+
+Outils disponibles :
+{list(noms_outils)}
+
+Règles :
+- Statistiques générales : obtenir_statistiques
+- Répartition DPE : obtenir_repartition_dpe
+- Consommation par classe : obtenir_consommation_par_classe
+- Corrélations : obtenir_correlations
+- Diagnostic : diagnostic_dataset
+- Nettoyage : nettoyer_dataset_mcp uniquement sur demande explicite
+- Calcul personnalisé : executer_requete_sql
+
+Pour une analyse complète, sélectionne tous les outils pertinents.
+N'invente aucun outil.
+Ne sélectionne pas deux fois le même outil.
+Ne lance jamais de nettoyage sans demande explicite.
+
+Utilise les appels de fonctions pour indiquer ton plan.
+"""
+
+    try:
+        reponse = await asyncio.wait_for(
+            client_ollama.chat(
+                model=MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                tools=outils_ollama,
+                options={
+                    "temperature": 0,
+                    "num_predict": 600
+                },
+                stream=False
+            ),
+            timeout=DELAI_INTERPRETATION
+        )
+
+        message = reponse.message
+
+        appels = []
+        noms_deja_ajoutes = set()
+
+        if getattr(message, "tool_calls", None):
+            for appel in message.tool_calls:
+
+                nom = appel.function.name
+                arguments = appel.function.arguments or {}
+
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        arguments = {}
+
+                if (
+                    nom in noms_outils
+                    and nom not in noms_deja_ajoutes
+                    and isinstance(arguments, dict)
+                ):
+                    appels.append({
+                        "name": nom,
+                        "arguments": arguments
+                    })
+
+                    noms_deja_ajoutes.add(nom)
+
+        if not appels:
+            appel_json = extraire_appel_json(
+                getattr(message, "content", ""),
+                noms_outils
+            )
+
+            if appel_json:
+                appels.append(appel_json)
+                noms_deja_ajoutes.add(appel_json["name"])
+
+        regles = {
+            "obtenir_statistiques": [
+                "statistiques",
+                "moyenne generale",
+                "statistiques generales"
+            ],
+            "obtenir_repartition_dpe": [
+                "repartition",
+                "classes dpe",
+                "repartition energetique",
+                "repartition des logements"
+            ],
+            "obtenir_consommation_par_classe": [
+                "consommation",
+                "consommation moyenne",
+                "consommation par classe"
+            ],
+            "obtenir_correlations": [
+                "correlations",
+                "correlation",
+                "relations statistiques"
+            ]
+        }
+
+        for nom, expressions in regles.items():
+            outil_demande = any(
+                expression in question_normalisee
+                for expression in expressions
+            )
+
+            if (
+                outil_demande
+                and nom in noms_outils
+                and nom not in noms_deja_ajoutes
+            ):
+                appels.append({
+                    "name": nom,
+                    "arguments": {}
+                })
+
+                noms_deja_ajoutes.add(nom)
+
+        appels = appels[:MAX_OUTILS_PLAN]
+
+        if appels:
+            print("\n[Agent] Plan choisi par Qwen :")
+            print(appels)
+            return appels
+
+    except Exception as erreur:
+        print(
+            "[Agent] Planification IA indisponible :",
+            erreur
+        )
+
+    # --------------------------------------------------
+    # 7. PLAN DE SECOURS
+    # --------------------------------------------------
+
+    selection = selectionner_outils(
+        question,
+        noms_outils
+    )
+
+    if selection:
+        print(
+            "[Agent] Utilisation du plan de secours :",
+            selection
+        )
+
+        return [
+            {
+                "name": nom,
+                "arguments": {}
+            }
+            for nom in selection
+        ]
+
+    return []
+
+def filtrer_arguments(nom_outil, arguments, schemas_outils):
+
+    schema = schemas_outils.get(nom_outil, {})
+    proprietes = schema.get("properties", {})
+
+    if not proprietes:
+        return {}
+
+    if not isinstance(arguments, dict):
+        return {}
+
+    arguments_corriges = {}
+
+    for cle, valeur in arguments.items():
+
+        if cle not in proprietes:
+            continue
+
+        if isinstance(valeur, dict) and "value" in valeur:
+            valeur = valeur["value"]
+
+        arguments_corriges[cle] = valeur
+
+    return arguments_corriges
+
+
+# ==================================================
+# 8. EXECUTION DES OUTILS MCP
+# ==================================================
+
+async def appeler_outil(client_mcp, nom_outil, arguments):
+
+    try:
+
+        resultat = await client_mcp.call_tool(
+            nom_outil,
+            arguments
+        )
+
+        contenu = []
+
+        for element in resultat.content:
+
+            texte = getattr(element, "text", None)
+
+            if texte:
+                contenu.append(texte)
+
+        sortie = "\n".join(contenu)
+
+        if not sortie:
+            sortie = json.dumps(
+                getattr(resultat, "structuredContent", {}),
+                ensure_ascii=False,
+                default=str
+            )
+
+        if getattr(resultat, "is_error", False):
+            return "Erreur de l'outil : " + sortie
+
+        return sortie
+
+    except Exception as erreur:
+        return f"Erreur lors de l'exécution : {erreur}"
+
+
+# ==================================================
+# 9. INTERPRETATION DES RESULTATS
+# ==================================================
+
+async def interpreter_resultats(
+    client_ollama,
+    question,
+    resultats
+):
+
+    # --------------------------------------------------
+    # 1. REPONSE DIRECTE POUR LE NOMBRE TOTAL
+    # --------------------------------------------------
+
+    if est_question_nombre_total(question):
+
+        for element in resultats:
+
+            if element.get("outil") != "diagnostic_dataset":
+                continue
+
+            try:
+
+                donnees = json.loads(element.get("resultat", ""))
+
+                nombre = donnees.get("nombre_lignes")
+
+                if isinstance(nombre, (int, float)):
+
+                    nombre_formate = f"{int(nombre):,}".replace(",", " ")
+
+                    if "logement" in normaliser(question):
+
+                        return (
+                            f"Le dataset DPE Villeurbanne contient "
+                            f"{nombre_formate} logements."
+                        )
+
+                    return (
+                        f"Le dataset contient "
+                        f"{nombre_formate} lignes."
+                    )
+
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                pass
+
+    # --------------------------------------------------
+    # 2. INTERPRETATION GENERALE PAR QWEN
+    # --------------------------------------------------
+
+    message_resultats = (
+        "Résultats réels des analyses :\n"
+        + json.dumps(resultats, ensure_ascii=False)
+    )
+
+    prompt = """
+Tu es DPE Intelligent Analyst.
+
+Réponds en français, clairement et uniquement à partir
+des résultats réels fournis.
+
+RÈGLES STRICTES :
+1. N'invente aucun chiffre.
+2. Ne complète jamais une valeur absente.
+3. Ne compare pas deux classes si les résultats
+   ne contiennent pas les valeurs des deux classes.
+4. Respecte exactement les nombres fournis.
+5. La consommation par m² s'exprime en kWh/m²/an.
+6. La consommation totale s'exprime en kWh/an.
+7. Une surface s'exprime en m².
+8. Ne confonds jamais les unités.
+9. A est la meilleure classe DPE et G la moins performante.
+10. Une consommation élevée indique une moins bonne performance.
+11. Si une comparaison n'est pas possible avec les résultats,
+    indique simplement que les données sont insuffisantes.
+12. Termine par une conclusion courte.
+"""
+
+    try:
+
+        reponse = await asyncio.wait_for(
+            client_ollama.chat(
+                model=MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": prompt
+                    },
+                    {
+                        "role": "user",
+                        "content": question + "\n\n" + message_resultats
+                    }
+                ],
+                options={
+                    "temperature": 0,
+                    "num_predict": 500
+                },
+                stream=False
+            ),
+            timeout=DELAI_INTERPRETATION
+        )
+
+        texte = reponse.message.content
+
+        if texte and texte.strip():
+            return texte
+
+        return "Ollama n'a pas généré de réponse."
+
+    except asyncio.TimeoutError:
+        return (
+            "Le délai d'interprétation est dépassé. "
+            "Les résultats ont été récupérés."
+        )
+
+    except Exception as erreur:
+        return f"Erreur d'interprétation : {erreur}"
+
+
+# ==================================================
+# 10. GENERATION SQL
+# ==================================================
+
+async def generer_requete_sql(
+    client_ollama,
+    question,
+    erreur=None,
+    ancienne_requete=None
+):
+
+    schema = """
+Table : logements
+
+Colonnes :
+numero_dpe, date_etablissement_dpe, etiquette_dpe,
+etiquette_ges, type_batiment, annee_construction,
+periode_construction, surface_habitable_logement,
+zone_climatique, nom_commune_ban, code_postal_ban,
+code_departement_ban, conso_5_usages_ep,
+conso_5_usages_par_m2_ep, emission_ges_5_usages,
+cout_total_5_usages, type_energie_principale_chauffage,
+type_energie_principale_ecs, type_ventilation,
+qualite_isolation_enveloppe.
+
+Signification importante des colonnes :
+- conso_5_usages_ep : consommation énergétique TOTALE
+  du logement, en kWh/an.
+- conso_5_usages_par_m2_ep : consommation énergétique
+  rapportée au m², en kWh/m²/an.
+- etiquette_dpe : classe énergétique A à G.
+- etiquette_ges : classe des émissions de gaz à effet de serre.
+- surface_habitable_logement : surface en m².
+"""
+
+    if erreur:
+
+        instruction = f"""
+Corrige la requête SQL suivante.
+
+Question : {question}
+Ancienne requête : {ancienne_requete}
+Erreur : {erreur}
+
+Génère une requête corrigée.
+"""
+
+    else:
+
+        instruction = f"""
+Transforme cette question en requête SQL DuckDB :
+
+{question}
+"""
+
+    prompt = f"""
+Tu es un expert SQL DuckDB spécialisé dans les données DPE.
+
+{schema}
+
+Règles obligatoires :
+
+1. Utilise uniquement SELECT ou WITH.
+2. Utilise uniquement la table logements.
+3. Utilise uniquement les colonnes indiquées dans le schéma du dataset.
+4. N'utilise jamais INSERT, UPDATE, DELETE, DROP ou toute autre commande de modification.
+5. N'ajoute aucun commentaire SQL.
+6. N'ajoute aucun point-virgule à la fin de la requête.
+7. Pour filtrer une classe DPE, utilise la colonne etiquette_dpe.
+8. Pour calculer une consommation énergétique moyenne par m²,
+   utilise AVG(conso_5_usages_par_m2_ep).
+9. N'utilise jamais AVG(conso_5_usages_ep) pour répondre
+   à une question sur la consommation moyenne par m².
+10. Pour calculer la consommation totale moyenne par logement,
+    utilise AVG(conso_5_usages_ep).
+11. Pour compter le nombre de logements, utilise COUNT(*).
+
+12. COMPARAISON DE PLUSIEURS CLASSES DPE :
+    - Utilise WHERE etiquette_dpe IN ('B', 'D')
+      pour filtrer les classes demandées.
+    - Ajoute obligatoirement etiquette_dpe dans SELECT.
+    - Ajoute obligatoirement GROUP BY etiquette_dpe.
+    - Chaque classe doit apparaître dans une ligne distincte.
+    - Ne calcule jamais une seule moyenne globale lorsque
+      l'utilisateur demande une comparaison entre plusieurs classes.
+    - N'invente jamais de classes supplémentaires.
+
+13. Pour comparer le nombre de logements et leur consommation
+    moyenne par m², utilise :
+    - COUNT(*) AS nombre_logements
+    - AVG(conso_5_usages_par_m2_ep)
+      AS consommation_moyenne_par_m2
+
+14. Pour une comparaison, trie les résultats avec
+    ORDER BY etiquette_dpe.
+
+15. Respecte exactement les critères demandés par l'utilisateur :
+    classes, indicateurs, filtres et mesures.
+
+16. Ne retourne que la requête SQL, sans explication ni texte
+    supplémentaire.
+
+{instruction}
+
+Retourne uniquement la requête SQL.
+"""
+
+    reponse = await asyncio.wait_for(
+        client_ollama.chat(
+            model=MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            options={
+                "temperature": 0,
+                "num_predict": 300
+            },
+            stream=False
+        ),
+        timeout=DELAI_INTERPRETATION
+    )
+
+    sql = reponse.message.content.strip()
+    sql = sql.replace("```sql", "").replace("```", "").strip()
+
+    debut = sql.upper().find("SELECT")
+    debut_with = sql.upper().find("WITH")
+
+    positions = [
+        p for p in [debut, debut_with]
+        if p >= 0
+    ]
+
+    if not positions:
+        raise ValueError(
+            "Ollama n'a pas généré de requête SELECT ou WITH."
+        )
+
+    sql = sql[min(positions):].strip()
+    sql = sql.rstrip(";").strip()
+
+    return sql
+
+
+# ==================================================
+# 11. EXECUTION SQL AVEC CORRECTION AUTOMATIQUE
+# ==================================================
+
+async def executer_sql_avec_correction(
+    client_ollama,
+    client_mcp,
+    question,
+    nombre_tentatives=3,
+    requete_initiale=None
+):
+
+    if requete_initiale:
+        requete = requete_initiale
+    else:
+        requete = await generer_requete_sql(
+            client_ollama,
+            question
+        )
+
+    for tentative in range(1, nombre_tentatives + 1):
+
+        print(f"\n[Tentative {tentative}/{nombre_tentatives}]")
+        print("Requête SQL :", requete)
+
+        sortie = await appeler_outil(
+            client_mcp,
+            "executer_requete_sql",
+            {"requete": requete}
+        )
+
+        if sortie.startswith((
+            "Erreur SQL :",
+            "Erreur de l'outil :",
+            "Erreur lors de l'exécution :"
+        )):
+
+            print("[Agent] Erreur SQL détectée :", sortie)
+
+            if tentative == nombre_tentatives:
+                return {
+                    "statut": "échec",
+                    "requete": requete,
+                    "resultat": sortie,
+                    "tentatives": tentative
+                }
+
+            requete = await generer_requete_sql(
+                client_ollama,
+                question,
+                erreur=sortie,
+                ancienne_requete=requete
+            )
+
+            continue
+
+        return {
+            "statut": "succès",
+            "requete": requete,
+            "resultat": sortie,
+            "tentatives": tentative
+        }
+
+    return {
+        "statut": "échec",
+        "requete": requete,
+        "resultat": "Nombre maximal de tentatives atteint.",
+        "tentatives": nombre_tentatives
+    }
+
+
+# ==================================================
+# 12. AGENT PRINCIPAL EN MODE CONVERSATION
+# ==================================================
+
+async def executer_agent():
+
+    if not SERVEUR_MCP.exists():
+        print("Erreur : serveur MCP introuvable.")
+        return
+
+    transport = StdioTransport(
+        command="python",
+        args=[str(SERVEUR_MCP)],
+        cwd=str(BASE_DIR)
+    )
+
+    client_ollama = AsyncClient()
+
+    print("\n===== DPE INTELLIGENT ANALYST =====")
+
+    try:
+
+        async with Client(transport) as client_mcp:
+
+            outils_mcp = await client_mcp.list_tools()
+
+            outils_ollama, schemas_outils = convertir_outils_mcp(
+                outils_mcp
+            )
+
+            noms_outils = {
+                outil.name for outil in outils_mcp
+            }
+
+            print("Connexion MCP réussie.")
+            print("Nombre d'outils :", len(outils_mcp))
+            print("Modèle :", MODEL)
+            print("L'agent est prêt !")
+
+            while True:
+
+                question = input("\nVous : ").strip()
+
+                if question.lower() in ["quitter", "exit", "stop"]:
+                    break
+
+                if not question:
+                    continue
+
+                appels = await planifier_outils_avec_ia(
+                    client_ollama,
+                    question,
+                    outils_ollama,
+                    noms_outils
+                )
+
+                if not appels:
+                    print(
+                        "\nAssistant : Je n'ai pas identifié "
+                        "d'opération adaptée à cette demande."
+                    )
+                    continue
+
+                print("\n[Agent] Plan d'exécution :")
+
+                for appel in appels:
+                    print("-", appel["name"])
+
+                resultats = []
+
+                for appel in appels:
+
+                    nom = appel["name"]
+
+                    if nom == "executer_requete_sql":
+
+                        arguments = filtrer_arguments(
+                            nom,
+                            appel["arguments"],
+                            schemas_outils
+                        )
+
+                        resultat_sql = await executer_sql_avec_correction(
+                            client_ollama,
+                            client_mcp,
+                            question,
+                            nombre_tentatives=3,
+                            requete_initiale=arguments.get("requete")
+                        )
+
+                        sortie = resultat_sql["resultat"]
+
+                        if resultat_sql["statut"] == "succès":
+                            print("[Agent] Requête SQL réussie.")
+                        else:
+                            print("[Agent] Échec SQL :", sortie)
+
+                    else:
+
+                        arguments = filtrer_arguments(
+                            nom,
+                            appel["arguments"],
+                            schemas_outils
+                        )
+
+                        print(f"\n[Agent] Exécution : {nom}")
+
+                        sortie = await appeler_outil(
+                            client_mcp,
+                            nom,
+                            arguments
+                        )
+
+                    print("[Agent] Résultat :", sortie)
+
+                    resultats.append({
+                        "outil": nom,
+                        "resultat": sortie
+                    })
+
+                texte_final = await interpreter_resultats(
+                    client_ollama,
+                    question,
+                    resultats
+                )
+
+                print("\nAssistant :", texte_final)
+
+    except Exception as erreur:
+        print("\nErreur de l'agent :", erreur)
+
+
+# ==================================================
+# 13. DEMARRAGE
+# ==================================================
+
+if __name__ == "__main__":
+
+    try:
+        asyncio.run(executer_agent())
+
+    except KeyboardInterrupt:
+        print("\nAgent arrêté.")
