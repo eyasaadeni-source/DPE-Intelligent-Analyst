@@ -3,9 +3,11 @@ import asyncio
 import json
 import time
 import unicodedata
+import re
 from pathlib import Path
 
 import pandas as pd
+from tools.analyse import generer_distributions_dataset
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
@@ -29,7 +31,6 @@ from agent.agent import (
 
 def normaliser_texte(texte):
     texte = str(texte).lower().strip()
-
     texte = unicodedata.normalize("NFD", texte)
 
     texte = "".join(
@@ -54,30 +55,148 @@ def detecter_analyse_complete(question):
         "rapport complet du dataset"
     ]
 
-    return any(expression in question for expression in expressions)
+    return any(
+        expression in question
+        for expression in expressions
+    )
 
 
-def detecter_outil_cible(question):
+def detecter_demande_visualisation(question):
     """
-    Identifie les questions DPE précises afin d'éviter
-    l'exécution inutile de plusieurs outils.
+    Détecte si l'utilisateur demande une visualisation
+    et identifie le type de graphique souhaité.
     """
 
     question = normaliser_texte(question)
 
-    # Consommation énergétique par classe
+    expressions_graphique = [
+        "graphique",
+        "graphe",
+        "diagramme",
+        "visualise",
+        "visualiser",
+        "affiche un graphique",
+        "represente graphiquement",
+        "courbe",
+        "histogramme"
+    ]
+
+    demande_graphique = any(
+        expression in question
+        for expression in expressions_graphique
+    )
+
+    if not demande_graphique:
+        return None
+
+    if any(
+        mot in question
+        for mot in ["camembert", "circulaire", "secteurs"]
+    ):
+        return "pie"
+
+    elif any(
+        mot in question
+        for mot in ["courbe", "evolution", "ligne"]
+    ):
+        return "line"
+
+    return "bar"
+
+
+def detecter_outil_cible(question):
+    """
+    Identifie les questions DPE précises.
+    Les comparaisons entre plusieurs classes utilisent SQL.
+    """
+
+    question = normaliser_texte(question)
+
+    # Nettoyage du dataset
+    expressions_nettoyage = [
+        "nettoie le dataset",
+        "nettoyer le dataset",
+        "nettoyage du dataset",
+        "nettoyer les donnees",
+        "nettoyage des donnees",
+        "traiter les valeurs manquantes",
+        "traitement des valeurs manquantes",
+        "remplacer les valeurs manquantes",
+        "gerer les valeurs manquantes"
+    ]
+
+    if any(
+        expression in question
+        for expression in expressions_nettoyage
+    ):
+        return "nettoyer_dataset_mcp"
+
+    # Comparaison de plusieurs classes DPE : priorité au SQL
+    classes = re.findall(
+        r"\bclasses?\s+([a-g])\b",
+        question
+    )
+
+    classes += re.findall(
+        r"\b(?:et|ou|,)\s*([a-g])\b",
+        question
+    )
+
+    classes_uniques = set(classes)
+
+    demande_comparaison = (
+        len(classes_uniques) >= 2
+        and any(
+            mot in question
+            for mot in [
+                "consommation",
+                "consomme",
+                "performance energetique",
+                "cout",
+                "emission",
+                "surface",
+                "compare",
+                "comparaison"
+            ]
+        )
+    )
+
+    if demande_comparaison:
+        return "executer_requete_sql"
+
+        # Consommation énergétique de toutes les classes
     expressions_consommation = [
         "consommation par classe",
         "consommation energetique par classe",
         "consommation moyenne par classe",
         "consommation de chaque classe",
-        "consommation energetique moyenne",
-        "consommation moyenne pour chaque classe"
+        "consommation energetique moyenne par classe",
+        "consommation moyenne pour chaque classe",
+        "consommation de toutes les classes",
+        "consommation moyenne de toutes les classes"
     ]
 
-    if any(
+    # Détecter les filtres personnalisés
+    filtre_personnalise = any(
         expression in question
-        for expression in expressions_consommation
+        for expression in [
+            "construits avant",
+            "construits apres",
+            "construits entre",
+            "construits en",
+            "surface superieure",
+            "surface inferieure",
+            "plus de",
+            "moins de"
+        ]
+    )
+
+    if (
+        not filtre_personnalise
+        and any(
+            expression in question
+            for expression in expressions_consommation
+        )
     ):
         return "obtenir_consommation_par_classe"
 
@@ -120,8 +239,17 @@ def detecter_outil_cible(question):
     expressions_correlations = [
         "correlation",
         "correlations",
+        "correlee",
+        "correlees",
         "variables correlees",
-        "relations entre les variables"
+        "variables les plus correlees",
+        "variables les plus correlees a la consommation",
+        "variables liees a la consommation",
+        "relation entre les variables",
+        "relations entre les variables",
+        "lien entre consommation et",
+        "liens avec la consommation",
+        "variables associees a la consommation"
     ]
 
     if any(
@@ -260,7 +388,7 @@ def formater_repartition_dpe(resultat_brut):
 # 5. FORMATAGE DE LA CONSOMMATION PAR CLASSE
 # ============================================================
 
-def formater_consommation_dpe(resultat_brut):
+def formater_consommation_dpe(resultat_brut, question=""):
 
     try:
         donnees = lire_json(resultat_brut)
@@ -273,6 +401,33 @@ def formater_consommation_dpe(resultat_brut):
             for element in donnees
         }
 
+        # Détecter une classe précise dans la question
+        question_normalisee = normaliser_texte(question)
+
+        classes_demandees = re.findall(
+            r"\b(?:classe\s+(?:dpe\s+)?|dpe\s+)([a-g])\b",
+            question_normalisee
+        )
+
+        classes_uniques = set(classes_demandees)
+
+        # Une seule classe demandée : afficher uniquement cette classe
+        if len(classes_uniques) == 1:
+
+            classe = classes_uniques.pop()
+            element = donnees_par_classe.get(classe.upper())
+
+            if not element:
+                return f"Aucune donnée disponible pour la classe DPE {classe.upper()}."
+
+            return (
+                f"Consommation énergétique moyenne des logements "
+                f"de classe DPE {classe.upper()} : "
+                f"{float(element['mean']):.2f} kWh/m²/an "
+                f"({int(element['count'])} logements)."
+            )
+
+        # Aucune classe précise ou plusieurs classes : afficher les résultats complets
         lignes = [
             "Consommation énergétique moyenne par classe :\n"
         ]
@@ -291,9 +446,8 @@ def formater_consommation_dpe(resultat_brut):
 
         return "\n".join(lignes)
 
-    except (ValueError, TypeError, KeyError):
-        return None
-
+    except (ValueError, TypeError, KeyError) as erreur:
+        return f"Erreur lors du formatage de la consommation : {erreur}"
 
 # ============================================================
 # 6. FORMATAGE DES STATISTIQUES
@@ -311,14 +465,26 @@ def formater_statistiques(resultat_brut):
 
         moyenne = statistiques["mean"]
         mediane = statistiques["50%"]
+        effectif = statistiques["count"]
 
-        nombre = int(
-            statistiques["count"]["surface_habitable_logement"]
+        # Nombre de surfaces renseignées
+        surfaces_renseignees = int(
+            effectif["surface_habitable_logement"]
+        )
+
+        # Nombre de logements ayant une consommation renseignée
+        logements_avec_consommation = int(
+            effectif["conso_5_usages_par_m2_ep"]
         )
 
         lignes = [
             "ANALYSE STATISTIQUE DU DATASET\n",
-            f"Nombre de logements : {nombre}",
+            "Nombre de surfaces renseignées : "
+            + str(surfaces_renseignees),
+            "Nombre de surfaces manquantes : "
+            + str(9998 - surfaces_renseignees),
+            "Nombre de logements avec consommation renseignée : "
+            + str(logements_avec_consommation),
             "\nSurface habitable :",
             f"- Moyenne : {moyenne['surface_habitable_logement']:.2f} m²",
             f"- Médiane : {mediane['surface_habitable_logement']:.2f} m²",
@@ -333,8 +499,11 @@ def formater_statistiques(resultat_brut):
 
         return "\n".join(lignes)
 
-    except (ValueError, TypeError, KeyError):
-        return None
+    except (ValueError, TypeError, KeyError) as erreur:
+        return (
+            "Erreur lors du formatage des statistiques : "
+            f"{erreur}"
+        )
 
 
 # ============================================================
@@ -388,7 +557,12 @@ def formater_diagnostic(resultat_brut):
 
         return "\n".join(lignes)
 
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError
+    ):
         return None
 
 
@@ -402,25 +576,34 @@ def formater_correlations(resultat_brut):
         donnees = lire_json(resultat_brut)
 
         if not donnees:
-            return "Aucune corrélation disponible."
+            return (
+                "ANALYSE DES CORRÉLATIONS\n\n"
+                "Aucune corrélation disponible."
+            )
 
         lignes = [
             "ANALYSE DES CORRÉLATIONS\n"
         ]
 
+        nombre_correlations = 0
+
         for element in donnees:
 
-            correlation = float(element["correlation"])
+            valeur = element.get("correlation")
+
+            # Ignorer les valeurs manquantes
+            if valeur is None:
+                continue
+
+            correlation = float(valeur)
 
             if pd.isna(correlation):
                 continue
 
             if abs(correlation) >= 0.7:
                 force = "forte"
-
             elif abs(correlation) >= 0.4:
                 force = "modérée"
-
             else:
                 force = "faible"
 
@@ -436,15 +619,26 @@ def formater_correlations(resultat_brut):
                 f"{correlation:+.2f} ({force} {sens})"
             )
 
-        lignes.append(
-            "\nAttention : une corrélation ne démontre pas "
-            "une relation de causalité."
-        )
+            nombre_correlations += 1
+
+        if nombre_correlations == 0:
+            lignes.append(
+                "Aucune corrélation numérique exploitable."
+            )
+        else:
+            lignes.append(
+                "\nAttention : une corrélation ne démontre "
+                "pas une relation de causalité."
+            )
 
         return "\n".join(lignes)
 
-    except (ValueError, TypeError, KeyError):
-        return None
+    except (ValueError, TypeError, KeyError) as erreur:
+
+        return (
+            "Erreur lors du formatage des corrélations : "
+            f"{erreur}"
+        )
 
 
 # ============================================================
@@ -458,19 +652,23 @@ def formater_analyse_complete(resultats):
         for element in resultats
     }
 
-    formateurs = [
-        ("diagnostic_dataset", formater_diagnostic),
-        ("obtenir_statistiques", formater_statistiques),
-        ("obtenir_repartition_dpe", formater_repartition_dpe),
-        ("obtenir_consommation_par_classe", formater_consommation_dpe),
-        ("obtenir_correlations", formater_correlations)
-    ]
+    formateurs = {
+    "obtenir_statistiques": formater_statistiques,
+    "obtenir_repartition_dpe": formater_repartition_dpe,
+    "obtenir_consommation_par_classe": formater_consommation_dpe,
+    "obtenir_logements_par_periode": formater_periodes,
+    "diagnostic_dataset": formater_diagnostic,
+    "obtenir_correlations": formater_correlations
+}
 
     sections = []
 
-    for nom_outil, formateur in formateurs:
+    for nom_outil, formateur in formateurs.items():
 
         if nom_outil not in resultats_par_outil:
+            sections.append(
+                f"{nom_outil} : résultat indisponible."
+            )
             continue
 
         try:
@@ -480,6 +678,10 @@ def formater_analyse_complete(resultats):
 
             if contenu:
                 sections.append(contenu)
+            else:
+                sections.append(
+                    f"{nom_outil} : aucun résultat exploitable."
+                )
 
         except Exception as erreur:
 
@@ -496,9 +698,6 @@ CONCLUSION
 L'analyse permet d'identifier les caractéristiques générales
 des logements, leur répartition énergétique et les différences
 de consommation entre les classes DPE.
-
-Les corrélations mettent en évidence certaines associations
-entre les variables, sans démontrer de relation de causalité.
 """
 
     return (
@@ -514,16 +713,36 @@ entre les variables, sans démontrer de relation de causalité.
 # ============================================================
 
 def verifier_dataset_dpe(fichier):
+    """
+    Détecte si un dataset est un dataset DPE.
+    Accepte les fichiers CSV et Excel.
+    """
 
     try:
-        colonnes = pd.read_csv(
-            fichier,
-            nrows=0
-        ).columns
+        fichier = Path(fichier)
+        extension = fichier.suffix.lower()
+
+        if extension == ".csv":
+            df = pd.read_csv(fichier, nrows=0)
+
+        elif extension in [".xlsx", ".xls"]:
+            df = pd.read_excel(fichier, nrows=0)
+
+        else:
+            return False
+
+        colonnes = [
+            str(colonne).strip().lower()
+            for colonne in df.columns
+        ]
 
         return "etiquette_dpe" in colonnes
 
-    except Exception:
+    except Exception as erreur:
+        print(
+            "[Agent] Erreur de détection du dataset DPE :",
+            erreur
+        )
         return False
 
 
@@ -542,7 +761,9 @@ async def traiter_question_detaillee_async(question, fichier=None):
         "resultats": [],
         "reponse": "",
         "duree": 0,
-        "erreur": None
+        "erreur": None,
+        "visualisation": None,
+        "graphiques": []
     }
 
     if not SERVEUR_MCP.exists():
@@ -579,13 +800,14 @@ async def traiter_question_detaillee_async(question, fichier=None):
     dataset_dpe = verifier_dataset_dpe(fichier)
 
     transport = StdioTransport(
-        command="python",
-        args=[
-            str(SERVEUR_MCP),
-            str(fichier)
-        ],
-        cwd=str(BASE_DIR)
-    )
+    command="python",
+    args=[
+        "-m",
+        "mcp_server.server",
+        str(fichier)
+    ],
+    cwd=str(BASE_DIR)
+  )
 
     client_ollama = AsyncClient()
 
@@ -615,16 +837,66 @@ async def traiter_question_detaillee_async(question, fichier=None):
             )
 
             # --------------------------------------------
-            # CORRECTION DU PLAN POUR LES QUESTIONS DPE
+            # CORRECTION DU PLAN
             # --------------------------------------------
 
             analyse_complete = detecter_analyse_complete(question)
 
             outil_cible = detecter_outil_cible(question)
 
-            if (
+            type_graphique = detecter_demande_visualisation(question)
+
+            print(
+                "[Agent] Type de graphique détecté :",
+                type_graphique
+            )
+
+            # --------------------------------------------
+            # ANALYSE COMPLETE
+            # --------------------------------------------
+
+            if analyse_complete:
+
+                if dataset_dpe:
+
+                    # Analyse complète spécialisée DPE
+                    outils_analyse_complete = [
+                        "diagnostic_dataset",
+                        "obtenir_statistiques",
+                        "obtenir_repartition_dpe",
+                        "obtenir_consommation_par_classe",
+                        "obtenir_correlations"
+                    ]
+
+                else:
+
+                    # Analyse complète générique
+                    outils_analyse_complete = [
+                        "diagnostic_dataset",
+                        "obtenir_statistiques",
+                        "obtenir_correlations"
+                    ]
+
+                appels = [
+                    {
+                        "name": nom,
+                        "arguments": {}
+                    }
+                    for nom in outils_analyse_complete
+                    if nom in noms_outils
+                ]
+
+                print(
+                    "\n[Agent] Analyse complète :",
+                    "DPE" if dataset_dpe else "Dataset générique"
+                )
+
+            # --------------------------------------------
+            # QUESTION CIBLEE DPE
+            # --------------------------------------------
+
+            elif (
                 dataset_dpe
-                and not analyse_complete
                 and outil_cible
                 and outil_cible in noms_outils
             ):
@@ -640,6 +912,33 @@ async def traiter_question_detaillee_async(question, fichier=None):
                     "\n[Agent] Question ciblée :",
                     outil_cible
                 )
+
+            # --------------------------------------------
+            # DETECTION DE LA VISUALISATION DPE
+            # --------------------------------------------
+
+            if (
+                dataset_dpe
+                and type_graphique
+                and any(
+                    appel["name"] == "obtenir_repartition_dpe"
+                    for appel in appels
+                )
+            ):
+
+                details["visualisation"] = {
+                    "type": type_graphique,
+                    "titre": "Nombre de logements par classe énergétique"
+                }
+
+            print(
+                "[Agent] Métadonnées visualisation :",
+                details["visualisation"]
+            )
+
+            # --------------------------------------------
+            # PLAN D'EXECUTION
+            # --------------------------------------------
 
             details["plan"] = [
                 appel["name"] for appel in appels
@@ -772,6 +1071,7 @@ async def traiter_question_detaillee_async(question, fichier=None):
                     "resultat": sortie
                 })
 
+                       
             # --------------------------------------------
             # FORMATAGE DE LA REPONSE
             # --------------------------------------------
@@ -793,7 +1093,6 @@ async def traiter_question_detaillee_async(question, fichier=None):
                         "obtenir_statistiques": formater_statistiques,
                         "obtenir_repartition_dpe": formater_repartition_dpe,
                         "obtenir_consommation_par_classe": formater_consommation_dpe,
-                        "obtenir_logements_par_periode": formater_periodes,
                         "diagnostic_dataset": formater_diagnostic,
                         "obtenir_correlations": formater_correlations
                     }
@@ -807,16 +1106,62 @@ async def traiter_question_detaillee_async(question, fichier=None):
 
                         if nom in formateurs:
 
-                            resultat_direct = formateurs[nom](brut)
+                            if nom == "obtenir_consommation_par_classe":
+
+                                resultat_direct = formater_consommation_dpe(
+                                    brut,
+                                    question
+                                )
+
+                            else:
+
+                                resultat_direct = formateurs[nom](brut)
 
                             if resultat_direct:
                                 sections.append(resultat_direct)
 
                     if sections:
 
-                        details["reponse"] = "\n\n".join(
-                            sections
-                        )
+                        details["reponse"] = "\n\n".join(sections)
+
+
+            # --------------------------------------------
+            # VISUALISATION GENERIQUE
+            # --------------------------------------------
+
+            if "generer_graphiques_dataset" in details["plan"]:
+
+                print(
+                    "\n[Agent] Génération des graphiques du dataset..."
+                )
+
+                try:
+
+                    details["graphiques"] = generer_distributions_dataset(
+                        str(fichier)
+                    )
+
+                    details["visualisation"] = {
+                        "type": "distributions",
+                        "titre": "Distribution des variables du dataset"
+                    }
+
+                    details["reponse"] = (
+                        f"J'ai généré {len(details['graphiques'])} "
+                        "graphiques pour les différentes variables "
+                        "du dataset."
+                    )
+
+                except Exception as erreur_graphique:
+
+                    details["erreur"] = str(erreur_graphique)
+
+                    details["reponse"] = (
+                        "Une erreur est survenue pendant la génération "
+                        f"des graphiques : {erreur_graphique}"
+                    )
+
+
 
             # --------------------------------------------
             # POUR IRIS ET LES AUTRES DATASETS

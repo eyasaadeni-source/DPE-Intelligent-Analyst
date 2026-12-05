@@ -19,7 +19,10 @@ FICHIER_PAR_DEFAUT = (
 # ============================================================
 
 def charger_donnees(fichier=None):
-    """Charge le dataset sélectionné."""
+    """
+    Charge un dataset au format CSV ou Excel.
+    Le fichier peut être fourni avec un chemin relatif ou absolu.
+    """
 
     fichier = Path(fichier) if fichier else FICHIER_PAR_DEFAUT
 
@@ -31,7 +34,19 @@ def charger_donnees(fichier=None):
             f"Fichier introuvable : {fichier}"
         )
 
-    return pd.read_csv(fichier, low_memory=False)
+    extension = fichier.suffix.lower()
+
+    if extension == ".csv":
+        return pd.read_csv(fichier, low_memory=False)
+
+    elif extension in [".xlsx", ".xls"]:
+        return pd.read_excel(fichier)
+
+    else:
+        raise ValueError(
+            "Format non pris en charge. "
+            "Veuillez utiliser un fichier CSV, XLSX ou XLS."
+        )
 
 
 # ============================================================
@@ -87,20 +102,46 @@ def obtenir_diagnostic(fichier=None):
 
 
 def obtenir_distributions(fichier=None, colonne=None, limite=20):
-    """Retourne la distribution d'une variable catégorielle."""
+    """
+    Retourne la distribution d'une variable.
+
+    limite :
+    - Nombre maximal de modalités affichées.
+    - None pour afficher toutes les modalités.
+    """
 
     df = charger_donnees(fichier)
+
+    if colonne is None:
+        raise ValueError("Veuillez préciser une colonne.")
 
     if colonne not in df.columns:
         raise ValueError(f"Colonne inconnue : {colonne}")
 
-    return (
-        df[colonne]
-        .value_counts(dropna=False)
-        .head(limite)
+    if limite is not None and (
+        not isinstance(limite, int) or limite <= 0
+    ):
+        raise ValueError(
+            "La limite doit être un entier positif ou None."
+        )
+
+    # Remplacer les valeurs manquantes par un libellé explicite
+    serie = df[colonne].astype("object").where(
+        df[colonne].notna(),
+        "Valeur manquante"
+    )
+
+    resultat = (
+        serie
+        .value_counts()
         .rename_axis("modalite")
         .reset_index(name="effectif")
     )
+
+    if limite is not None:
+        resultat = resultat.head(limite)
+
+    return resultat.reset_index(drop=True)
 
 
 def obtenir_correlations(fichier=None):
@@ -118,6 +159,7 @@ def obtenir_correlations(fichier=None):
     matrice = df[colonnes].corr().round(3)
 
     resultat = matrice.stack().reset_index()
+
     resultat.columns = [
         "variable_1",
         "variable_2",
@@ -164,7 +206,9 @@ def obtenir_repartition_dpe(fichier=None):
     df = charger_donnees(fichier)
 
     if "etiquette_dpe" not in df.columns:
-        raise ValueError("Cette analyse nécessite la colonne etiquette_dpe.")
+        raise ValueError(
+            "Cette analyse nécessite la colonne etiquette_dpe."
+        )
 
     return repartition_dpe(df)
 
@@ -190,7 +234,9 @@ def obtenir_consommation_par_classe(fichier=None):
     ]
 
     if not all(c in df.columns for c in colonnes_requises):
-        raise ValueError("Colonnes nécessaires à l'analyse DPE absentes.")
+        raise ValueError(
+            "Colonnes nécessaires à l'analyse DPE absentes."
+        )
 
     resultat = consommation_par_classe(df)
     resultat.index.name = "etiquette_dpe"
@@ -230,6 +276,9 @@ def correlation_variables(df):
         if colonne in df.columns
     ]
 
+    if len(colonnes_existantes) < 2:
+        return pd.DataFrame()
+
     return df[colonnes_existantes].corr().round(2)
 
 
@@ -242,8 +291,14 @@ def tester_analyses():
 
     df = charger_donnees()
 
+    print("\nDimensions :")
+    print(df.shape)
+
     print("\nStatistiques :")
     print(statistiques_generales(df))
+
+    print("\nDiagnostic :")
+    print(obtenir_diagnostic())
 
     print("\nRépartition DPE :")
     print(obtenir_repartition_dpe())
@@ -253,22 +308,98 @@ def tester_analyses():
 
     print("\n===== TEST DATASET IRIS =====")
 
-    iris = charger_donnees("data/iris.csv")
+    fichier_iris = BASE_DIR / "data" / "iris.csv"
 
-    print("\nDimensions :")
-    print(iris.shape)
+    if fichier_iris.exists():
+        iris = charger_donnees(fichier_iris)
 
-    print("\nStatistiques :")
-    print(statistiques_generales(iris))
+        print("\nDimensions :")
+        print(iris.shape)
 
-    print("\nDiagnostic :")
-    print(obtenir_diagnostic("data/iris.csv"))
+        print("\nStatistiques :")
+        print(statistiques_generales(iris))
 
-    print("\nCorrélations :")
-    print(obtenir_correlations("data/iris.csv"))
+        print("\nDiagnostic :")
+        print(obtenir_diagnostic(fichier_iris))
+
+        print("\nCorrélations :")
+        print(obtenir_correlations(fichier_iris))
+
+    else:
+        print("Dataset Iris non trouvé : test ignoré.")
 
     print("\nTous les tests sont terminés.")
 
 
 if __name__ == "__main__":
     tester_analyses()
+
+
+def generer_distributions_dataset(fichier=None):
+    """
+    Génère les distributions de toutes les variables du dataset.
+    Variables numériques : histogrammes.
+    Variables catégorielles : diagrammes en barres.
+    """
+
+    import plotly.express as px
+
+    df = charger_donnees(fichier)
+
+    graphiques = []
+
+    for colonne in df.columns:
+
+        serie = df[colonne].dropna()
+
+        if serie.empty:
+            continue
+
+        # Variables numériques
+        if pd.api.types.is_numeric_dtype(df[colonne]):
+
+            fig = px.histogram(
+                df,
+                x=colonne,
+                title=f"Distribution de {colonne}",
+                labels={colonne: colonne},
+                template="plotly_white"
+            )
+
+        # Variables catégorielles
+        else:
+
+            distribution = (
+                serie.astype(str)
+                .value_counts()
+                .reset_index()
+            )
+
+            distribution.columns = [
+                "modalite",
+                "effectif"
+            ]
+
+            fig = px.bar(
+                distribution,
+                x="modalite",
+                y="effectif",
+                title=f"Distribution de {colonne}",
+                labels={
+                    "modalite": colonne,
+                    "effectif": "Effectif"
+                },
+                template="plotly_white"
+            )
+
+        graphiques.append({
+            "colonne": colonne,
+            "type": (
+                "histogramme"
+                if pd.api.types.is_numeric_dtype(df[colonne])
+                else "diagramme_en_barres"
+            ),
+            "figure": fig
+        })
+
+    return graphiques

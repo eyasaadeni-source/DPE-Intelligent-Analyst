@@ -74,22 +74,45 @@ def normaliser(texte):
 # 2.1 DETECTION DU NOMBRE TOTAL DE LOGEMENTS
 # ==================================================
 
+
 def est_question_nombre_total(question):
 
     q = normaliser(question)
 
+    # Exclure les questions qui demandent un calcul précis
     exclusions = [
         "par classe",
         "par periode",
         "selon la classe",
         "selon les classes",
         "repartition",
-        "distribution"
+        "distribution",
+        "classe energetique",
+        "classe dpe",
+        "etiquette dpe",
+        "etiquette energetique",
+        "superieur",
+        "inferieur",
+        "plus de",
+        "moins de",
+        "au moins",
+        "au maximum",
+        "egal a",
+        "entre ",
+        "surface",
+        "consommation",
+        "emission",
+        "cout",
+        "annee",
+        "date",
+        "type de",
+        "chauffage"
     ]
 
     if any(mot in q for mot in exclusions):
         return False
 
+    # Questions portant uniquement sur le nombre total
     expressions = [
         "combien de logements",
         "combien de logement",
@@ -111,6 +134,7 @@ def est_question_nombre_total(question):
     ]
 
     return any(expression in q for expression in expressions)
+
 
 
 # ==================================================
@@ -153,6 +177,7 @@ def convertir_outils_mcp(outils_mcp):
 # 4. SELECTION PAR REGLES (SECOURS)
 # ==================================================
 
+
 def selectionner_outils(question, noms_outils):
 
     q = normaliser(question)
@@ -161,6 +186,10 @@ def selectionner_outils(question, noms_outils):
     def ajouter(nom):
         if nom in noms_outils and nom not in selection:
             selection.append(nom)
+
+    # --------------------------------------------------
+    # 1. ANALYSE COMPLETE
+    # --------------------------------------------------
 
     analyse_complete = any(mot in q for mot in [
         "analyse complete",
@@ -185,10 +214,17 @@ def selectionner_outils(question, noms_outils):
 
         return selection
 
-    # PRIORITE : nombre total de logements
+    # --------------------------------------------------
+    # 2. NOMBRE TOTAL DE LOGEMENTS
+    # --------------------------------------------------
+
     if est_question_nombre_total(q):
         ajouter("diagnostic_dataset")
         return selection
+
+    # --------------------------------------------------
+    # 3. NETTOYAGE
+    # --------------------------------------------------
 
     if any(mot in q for mot in [
         "nettoie",
@@ -200,6 +236,10 @@ def selectionner_outils(question, noms_outils):
         ajouter("nettoyer_dataset_mcp")
         return selection
 
+    # --------------------------------------------------
+    # 4. DIAGNOSTIC
+    # --------------------------------------------------
+
     if any(mot in q for mot in [
         "diagnostic",
         "valeurs manquantes",
@@ -209,6 +249,10 @@ def selectionner_outils(question, noms_outils):
     ]):
         ajouter("diagnostic_dataset")
         return selection
+
+    # --------------------------------------------------
+    # 5. CORRELATIONS
+    # --------------------------------------------------
 
     if any(mot in q for mot in [
         "correlation",
@@ -222,6 +266,90 @@ def selectionner_outils(question, noms_outils):
         ajouter("obtenir_correlations")
         return selection
 
+    # --------------------------------------------------
+    # 6. COMPARAISON DE CLASSES : PRIORITE SQL
+    # --------------------------------------------------
+
+    classes = re.findall(r"\bclasses?\s+([a-g])\b", q)
+
+    classes += re.findall(
+        r"\b(?:et|ou|,)\s*(?:de\s+)?(?:la\s+)?classe?\s+([a-g])\b",
+        q
+    )
+
+    classes += re.findall(
+        r"\b(?:et|ou|,)\s*([a-g])\b",
+        q
+    )
+
+    classes_uniques = set(classes)
+
+    comparaison_classes = (
+        len(classes_uniques) >= 2
+        and any(mot in q for mot in [
+            "consommation",
+            "consomme",
+            "cout",
+            "emission",
+            "surface",
+            "performance energetique"
+        ])
+    )
+
+    if comparaison_classes:
+        ajouter("executer_requete_sql")
+        return selection
+
+    # --------------------------------------------------
+    # 7. REPARTITION DPE, Y COMPRIS EN GRAPHIQUE
+    # --------------------------------------------------
+
+    demande_repartition_dpe = any(mot in q for mot in [
+        "repartition",
+        "distribution",
+        "classe dpe",
+        "classes dpe",
+        "classe energetique",
+        "classes energetiques",
+        "etiquette dpe"
+    ])
+
+    demande_graphique = any(mot in q for mot in [
+        "graphique",
+        "graphiques",
+        "visualisation",
+        "visualisations",
+        "visualise",
+        "visualiser",
+        "affiche la distribution",
+        "afficher la distribution"
+    ])
+
+    if demande_repartition_dpe:
+        ajouter("obtenir_repartition_dpe")
+
+        # L'outil de répartition DPE existe, mais l'outil
+        # générique de graphique n'est pas disponible.
+        # On retourne donc l'outil de données pour la répartition.
+        if selection:
+            return selection
+
+    # --------------------------------------------------
+    # 8. GRAPHIQUES GENERIQUES
+    # --------------------------------------------------
+
+    if demande_graphique:
+        ajouter("generer_graphiques_dataset")
+
+        # Ne pas retourner une liste vide si cet outil
+        # n'est pas disponible : laisser les autres règles agir.
+        if selection:
+            return selection
+
+    # --------------------------------------------------
+    # 9. STATISTIQUES
+    # --------------------------------------------------
+
     if any(mot in q for mot in [
         "statistique",
         "statistiques",
@@ -234,23 +362,33 @@ def selectionner_outils(question, noms_outils):
         ajouter("obtenir_statistiques")
         return selection
 
+    # --------------------------------------------------
+    # 10. CONSOMMATION DE TOUTES LES CLASSES
+    # --------------------------------------------------
+
     if any(mot in q for mot in [
-        "repartition",
-        "classe la plus frequente",
-        "plus representee",
-        "distribution des classes",
-        "nombre par classe"
+        "consommation de toutes les classes",
+        "consommation moyenne de toutes les classes",
+        "consommation par classe de a a g"
     ]):
-        ajouter("obtenir_repartition_dpe")
+        ajouter("obtenir_consommation_par_classe")
         return selection
+
+    # --------------------------------------------------
+    # 11. AUTRES QUESTIONS DE CONSOMMATION
+    # --------------------------------------------------
 
     if any(mot in q for mot in [
         "consommation",
         "consomme",
         "performance energetique"
     ]):
-        ajouter("obtenir_consommation_par_classe")
+        ajouter("executer_requete_sql")
         return selection
+
+    # --------------------------------------------------
+    # 12. PERIODE DE CONSTRUCTION
+    # --------------------------------------------------
 
     if any(mot in q for mot in [
         "periode de construction",
@@ -262,12 +400,17 @@ def selectionner_outils(question, noms_outils):
         ajouter("obtenir_logements_par_periode")
         return selection
 
+    # --------------------------------------------------
+    # 13. SQL EXPLICITE
+    # --------------------------------------------------
+
     if any(mot in q for mot in [
         "requete sql",
         "sql",
         "execute cette requete"
     ]):
         ajouter("executer_requete_sql")
+        return selection
 
     return selection
 
@@ -326,10 +469,11 @@ async def planifier_outils_avec_ia(
     - En cas d'échec : plan de secours
     """
 
-    if not outils_ollama:
-        return []
-
     question_normalisee = normaliser(question)
+
+    print("\n[Agent] Outils disponibles :", noms_outils)
+    print("[Agent] Outils Ollama :", len(outils_ollama))
+    print("[Agent] Question normalisée :", question_normalisee)
 
     # --------------------------------------------------
     # 1. NOMBRE TOTAL DE LOGEMENTS
@@ -346,22 +490,115 @@ async def planifier_outils_avec_ia(
             "arguments": {}
         }]
 
+
+
+        # --------------------------------------------------
+    # 2. DIAGNOSTIC : VALEURS MANQUANTES ET DOUBLONS
+    # --------------------------------------------------
+
+    expressions_diagnostic = [
+        "valeurs manquantes",
+        "valeur manquante",
+        "donnees manquantes",
+        "donnees manquante",
+        "cellules vides",
+        "valeurs nulles",
+        "nombre de doublons",
+        "combien de doublons",
+        "qualite des donnees",
+        "qualite du dataset",
+        "diagnostic du dataset"
+    ]
+
+    if (
+        any(mot in question_normalisee for mot in expressions_diagnostic)
+        and "diagnostic_dataset" in noms_outils
+    ):
+        print("\n[Agent] Diagnostic : diagnostic_dataset")
+
+        return [{
+            "name": "diagnostic_dataset",
+            "arguments": {}
+        }]
+
+    # --------------------------------------------------
+    # 3. VISUALISATION DE TOUTES LES VARIABLES
+    # --------------------------------------------------
+
+    expressions_visualisation = [
+        "affiche les graphiques",
+        "afficher les graphiques",
+        "affiche la distribution",
+        "afficher la distribution",
+        "sous forme de graphiques",
+        "distribution des differentes variables",
+        "distribution de toutes les variables",
+        "visualisation des variables",
+        "visualise les variables",
+        "graphiques de distribution"
+    ]
+
+    if (
+        any(mot in question_normalisee for mot in expressions_visualisation)
+        and "generer_graphiques_dataset" in noms_outils
+    ):
+        print("\n[Agent] Visualisation : generer_graphiques_dataset")
+
+        return [{
+            "name": "generer_graphiques_dataset",
+            "arguments": {}
+        }]
+
+
+        # --------------------------------------------------
+    # VISUALISATION DE TOUTES LES VARIABLES
+    # --------------------------------------------------
+
+    expressions_visualisation = [
+        "affiche les graphiques",
+        "afficher les graphiques",
+        "sous forme de graphiques",
+        "distribution des differentes variables",
+        "distribution de toutes les variables",
+        "visualisation des variables",
+        "visualise les variables",
+        "graphiques de distribution"
+    ]
+
+    if (
+        any(mot in question_normalisee for mot in expressions_visualisation)
+        and "generer_graphiques_dataset" in noms_outils
+    ):
+        print("\n[Agent] Visualisation : generer_graphiques_dataset")
+
+        return [{
+            "name": "generer_graphiques_dataset",
+            "arguments": {}
+        }]
+
+
+
     # --------------------------------------------------
     # 2. CLASSE DPE LA PLUS REPRESENTEE
     # --------------------------------------------------
 
     expressions_repartition = [
-        "classe dpe la plus representee",
-        "classe la plus representee",
-        "classe dpe la plus frequente",
-        "classe la plus frequente",
-        "quelle classe est la plus representee",
-        "quelle est la classe la plus representee",
-        "quelle classe est la plus frequente",
-        "quelle est la classe la plus frequente",
-        "repartition des classes dpe",
-        "repartition des classes energetiques"
-    ]
+    "classe dpe la plus representee",
+    "classe la plus representee",
+    "classe energetique la plus representee",
+    "quelle est la classe energetique la plus representee",
+    "quelle classe energetique est la plus representee",
+    "classe dpe la plus frequente",
+    "classe la plus frequente",
+    "classe energetique la plus frequente",
+    "quelle est la classe energetique la plus frequente",
+    "quelle classe est la plus representee",
+    "quelle est la classe la plus representee",
+    "quelle classe est la plus frequente",
+    "quelle est la classe la plus frequente",
+    "repartition des classes dpe",
+    "repartition des classes energetiques"
+]
 
     if (
         any(mot in question_normalisee for mot in expressions_repartition)
@@ -373,6 +610,120 @@ async def planifier_outils_avec_ia(
             "name": "obtenir_repartition_dpe",
             "arguments": {}
         }]
+
+
+
+        # --------------------------------------------------
+    # 3. REPARTITION PAR COLONNE
+    # --------------------------------------------------
+
+    demande_repartition = any(
+        mot in question_normalisee
+        for mot in [
+            "repartition",
+            "distribution",
+            "nombre de logements",
+            "combien de logements"
+        ]
+    )
+
+    colonnes_repartition = {
+    # Zones climatiques
+    "zone climatique": "zone_climatique",
+    "zones climatiques": "zone_climatique",
+
+    # Ventilation
+    "type de ventilation": "type_ventilation",
+    "types de ventilation": "type_ventilation",
+    "ventilation": "type_ventilation",
+
+    # Énergie de chauffage
+    "chauffage": "type_energie_principale_chauffage",
+    "energie de chauffage": "type_energie_principale_chauffage",
+    "energie principale de chauffage": "type_energie_principale_chauffage",
+
+    # Énergie pour l'eau chaude sanitaire
+    "eau chaude sanitaire": "type_energie_principale_ecs",
+    "energie eau chaude sanitaire": "type_energie_principale_ecs",
+    "energie principale pour l'eau chaude sanitaire": "type_energie_principale_ecs",
+    "energie principale de l'eau chaude sanitaire": "type_energie_principale_ecs",
+    "energie ecs": "type_energie_principale_ecs",
+    "ecs": "type_energie_principale_ecs",
+
+    # Type de bâtiment
+    "type de batiment": "type_batiment",
+    "types de batiments": "type_batiment",
+
+    # Qualité de l'isolation
+    "qualite isolation": "qualite_isolation_enveloppe",
+    "qualite de l'isolation": "qualite_isolation_enveloppe",
+    "qualite de l'isolation de l'enveloppe": "qualite_isolation_enveloppe",
+    "qualite isolation enveloppe": "qualite_isolation_enveloppe",
+    "isolation enveloppe": "qualite_isolation_enveloppe",
+    "isolation des logements": "qualite_isolation_enveloppe",
+
+    # Période de construction
+    "periode de construction": "periode_construction",
+    "periodes de construction": "periode_construction"
+    }
+
+    colonne_demandee = next(
+        (
+            colonne
+            for expression, colonne in colonnes_repartition.items()
+            if expression in question_normalisee
+        ),
+        None
+    )
+
+    if (
+        demande_repartition
+        and colonne_demandee
+        and "obtenir_distributions" in noms_outils
+    ):
+        print(
+            f"\n[Agent] Répartition par {colonne_demandee} : "
+            "obtenir_distributions"
+        )
+
+        return [{
+            "name": "obtenir_distributions",
+            "arguments": {
+                "colonne": colonne_demandee,
+                "limite": 20
+            }
+        }]
+
+    # --------------------------------------------------
+    # 3. QUESTIONS SUR LES CORRELATIONS
+    # --------------------------------------------------
+
+    expressions_correlation = [
+        "correlation",
+        "correlations",
+        "relation entre",
+        "relations entre",
+        "lien entre",
+        "liens entre",
+        "surface et consommation",
+        "surface des logements et leur consommation",
+        "relation entre la surface",
+        "relation entre la superficie"
+    ]
+
+    if (
+        any(mot in question_normalisee for mot in expressions_correlation)
+        and "obtenir_correlations" in noms_outils
+    ):
+        print("\n[Agent] Analyse des corrélations : obtenir_correlations")
+
+        return [{
+            "name": "obtenir_correlations",
+            "arguments": {}
+        }]
+
+
+
 
     # --------------------------------------------------
     # 3. DETECTION DES CLASSES DPE
@@ -414,14 +765,107 @@ async def planifier_outils_avec_ia(
         ]
     )
 
+    
     # --------------------------------------------------
     # 5. QUESTIONS CIBLEES : SQL
     # --------------------------------------------------
 
+    expressions_sql = [
+    "requete sql",
+    "requêtes sql",
+    "executer une requete",
+    "executer des requetes",
+    "generer une requete",
+    "generer des requetes",
+    "interroger le dataset",
+    "question personnalisee",
+    "calcul personnalise",
+    "calculer le nombre de logements",
+    "combien de logements ont",
+    "quelle est la moyenne",
+    "quel est le cout moyen",
+    "quelle est la surface moyenne",
+    "surface habitable moyenne",
+    "moyenne de la surface habitable",
+    "surface moyenne des logements",
+
+    # Comparaisons entre classes DPE
+    "compare la consommation",
+    "comparer la consommation",
+    "comparaison de la consommation",
+    "consommation entre les classes",
+    "difference de consommation",
+    "ecart de consommation"
+]
+
+    demande_sql = any(
+        normaliser(expression) in question_normalisee
+        for expression in expressions_sql
+    )
+
+
+        # Questions de comptage avec conditions personnalisées
+    comptage_conditionnel = (
+        any(
+            expression in question_normalisee
+            for expression in [
+                "combien de logements",
+                "nombre de logements"
+            ]
+        )
+        and any(
+            expression in question_normalisee
+            for expression in [
+                "construits avant",
+                "construits apres",
+                "construits entre",
+                "superieur a",
+                "inferieur a",
+                "plus de",
+                "moins de",
+                "ayant une classe",
+                "avec une classe",
+                "classe dpe"
+            ]
+        )
+    )
+
+    demande_sql = demande_sql or comptage_conditionnel
+
+
+    # Questions de moyenne avec conditions personnalisées
+    moyenne_conditionnelle = (
+        "moyenne" in question_normalisee
+        and any(
+            expression in question_normalisee
+            for expression in [
+                "construits avant",
+                "construits apres",
+                "construits entre",
+                "construits en",
+                "surface superieure",
+                "surface inferieure"
+            ]
+        )
+    )
+
+    demande_sql = demande_sql or moyenne_conditionnelle
+
+    demande_sql = demande_sql or (
+        comparaison_classes
+        and any(
+            mot in question_normalisee
+            for mot in ["consommation", "cout", "emission", "surface"]
+        )
+    )
+
     if (
         (
-            (bool(classes_detectees) and demande_personnalisee)
-            or comparaison_classes
+            demande_sql
+            or (
+                (bool(classes_detectees) and demande_personnalisee)
+                or comparaison_classes
+            )
         )
         and "executer_requete_sql" in noms_outils
     ):
@@ -431,6 +875,7 @@ async def planifier_outils_avec_ia(
             "name": "executer_requete_sql",
             "arguments": {}
         }]
+
 
     # --------------------------------------------------
     # 6. PLANIFICATION AVEC QWEN
@@ -448,7 +893,8 @@ Outils disponibles :
 Règles :
 - Statistiques générales : obtenir_statistiques
 - Répartition DPE : obtenir_repartition_dpe
-- Consommation par classe : obtenir_consommation_par_classe
+- Consommation par classe : obtenir_consommation_par_classe uniquement si l'utilisateur demande la consommation de toutes les classes.
+- Comparaison entre deux classes DPE : executer_requete_sql.
 - Corrélations : obtenir_correlations
 - Diagnostic : diagnostic_dataset
 - Nettoyage : nettoyer_dataset_mcp uniquement sur demande explicite
@@ -538,9 +984,9 @@ Utilise les appels de fonctions pour indiquer ton plan.
                 "repartition des logements"
             ],
             "obtenir_consommation_par_classe": [
-                "consommation",
-                "consommation moyenne",
-                "consommation par classe"
+                "consommation de toutes les classes",
+                "consommation moyenne de toutes les classes",
+                "consommation par classe de a a g"
             ],
             "obtenir_correlations": [
                 "correlations",
@@ -548,6 +994,7 @@ Utilise les appels de fonctions pour indiquer ton plan.
                 "relations statistiques"
             ]
         }
+        
 
         for nom, expressions in regles.items():
             outil_demande = any(
@@ -580,7 +1027,8 @@ Utilise les appels de fonctions pour indiquer ton plan.
             erreur
         )
 
-    # --------------------------------------------------
+
+        # --------------------------------------------------
     # 7. PLAN DE SECOURS
     # --------------------------------------------------
 
@@ -680,7 +1128,55 @@ async def interpreter_resultats(
     question,
     resultats
 ):
+        # --------------------------------------------------
+    # 0. REPONSE DIRECTE : NOMBRE DE LIGNES ET COLONNES
+    # --------------------------------------------------
 
+    question_normalisee = normaliser(question)
+
+    demande_dimensions = (
+        "ligne" in question_normalisee
+        and "colonne" in question_normalisee
+    )
+
+    if demande_dimensions:
+
+        for element in resultats:
+
+            if element.get("outil") != "diagnostic_dataset":
+                continue
+
+            try:
+
+                donnees = element.get("resultat", {})
+
+                if isinstance(donnees, str):
+                    donnees = json.loads(donnees)
+
+                nombre_lignes = donnees.get("nombre_lignes")
+                nombre_colonnes = donnees.get("nombre_colonnes")
+
+                if nombre_colonnes is None:
+                    colonnes = donnees.get("colonnes")
+
+                    if isinstance(colonnes, list):
+                        nombre_colonnes = len(colonnes)
+
+                if (
+                    isinstance(nombre_lignes, (int, float))
+                    and isinstance(nombre_colonnes, (int, float))
+                ):
+
+                    return (
+                        f"Le dataset contient "
+                        f"{int(nombre_lignes):,}".replace(",", " ")
+                        + " lignes et "
+                        + f"{int(nombre_colonnes):,}".replace(",", " ")
+                        + " colonnes."
+                    )
+
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                pass
     # --------------------------------------------------
     # 1. REPONSE DIRECTE POUR LE NOMBRE TOTAL
     # --------------------------------------------------
@@ -717,6 +1213,68 @@ async def interpreter_resultats(
             except (json.JSONDecodeError, AttributeError, TypeError):
                 pass
 
+
+
+    # --------------------------------------------------
+    # 2. AFFICHAGE DIRECT DES REPARTITIONS
+    # --------------------------------------------------
+
+    for element in resultats:
+
+        if element.get("outil") != "obtenir_distributions":
+            continue
+
+        donnees = element.get("resultat", [])
+
+        if isinstance(donnees, str):
+            donnees = json.loads(donnees)
+
+        if not isinstance(donnees, list):
+            continue
+
+        modalites = []
+        manquants = 0
+
+        for ligne in donnees:
+            modalite = ligne.get("modalite")
+            effectif = int(ligne.get("effectif", 0))
+
+            if modalite is None or str(modalite).strip() in [
+                "", "Valeur manquante"
+            ]:
+                manquants += effectif
+            else:
+                modalites.append((str(modalite), effectif))
+
+        modalites.sort(key=lambda x: x[1], reverse=True)
+
+        lignes = [
+            f"{i}. {nom} : {effectif} logements"
+            for i, (nom, effectif) in enumerate(modalites, start=1)
+        ]
+
+        total_renseigne = sum(effectif for _, effectif in modalites)
+        total = total_renseigne + manquants
+
+        reponse = (
+            "Répartition des logements :\n\n"
+            + "\n".join(lignes)
+            + f"\n\nTotal avec une valeur renseignée : {total_renseigne}."
+        )
+
+        if manquants:
+            reponse += f"\nValeurs manquantes : {manquants}."
+
+        reponse += f"\nTotal général : {total}."
+
+        if modalites:
+            nom, effectif = modalites[0]
+            reponse += (
+                f"\n\nLe type le plus fréquent est {nom}, "
+                f"avec {effectif} logements."
+            )
+
+        return reponse
     # --------------------------------------------------
     # 2. INTERPRETATION GENERALE PAR QWEN
     # --------------------------------------------------
@@ -1041,6 +1599,10 @@ async def executer_agent():
             noms_outils = {
                 outil.name for outil in outils_mcp
             }
+
+            print("\n[Agent] Outils MCP disponibles :")
+            for nom in sorted(noms_outils):
+                print("-", nom)
 
             print("Connexion MCP réussie.")
             print("Nombre d'outils :", len(outils_mcp))
